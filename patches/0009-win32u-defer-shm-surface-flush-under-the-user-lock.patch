@@ -1,0 +1,79 @@
+From 9ea13c801a4cb9a224248f0a63e7d6256f43ba11 Mon Sep 17 00:00:00 2001
+From: Abdennour Helhal
+ <295901912+abdennourhelhal-dev@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:20:03 +0100
+Subject: [PATCH 09/10] win32u: Defer flushing a cross-process child's shm
+ surface under the user lock.
+
+A child window whose parent belongs to another process gets an shm
+surface (CX HACK 23950), and shm_surface_flush() hands its bits to the
+parent's process with send_message_timeout(). apply_window_pos() holds
+the user lock (get_win_ptr) while it calls update_surface_region(), and
+window_surface_set_shape() flushes, so moving or resizing such a child
+reaches send_inter_thread_message() under the lock and asserts:
+
+  err:system:user_check_not_lock BUG: holding USER lock
+  Assertion failed: (0), function user_check_not_lock, file sysparams.c, line 351.
+
+WebView2 hosts its browser window this way inside the app's window, so
+WebView2 apps lose msedgewebview2.exe right after the first resize and
+show a blank window.
+
+Return FALSE from the flush while the current thread holds the lock:
+window_surface_flush() then keeps the bounds dirty, and the next flush
+(the idle flush in the message loop) delivers them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/dce.c            | 5 +++++
+ dlls/win32u/sysparams.c      | 5 +++++
+ dlls/win32u/win32u_private.h | 1 +
+ 3 files changed, 11 insertions(+)
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index b7e7170..55ab1b1 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -763,6 +763,11 @@ static BOOL shm_surface_flush( struct window_surface *window_surface, const RECT
+ 
+     TRACE("%p\n", surface);
+ 
++    /* The parent window lives in another process, so flushing means sending it a message,
++     * which can't be done under the user lock (apply_window_pos -> update_surface_region
++     * holds it). Returning FALSE keeps the bounds dirty for the next flush. */
++    if (user_lock_held()) return FALSE;
++
+     params.section = HandleToLong( surface->section );
+     params.hwnd = HandleToLong( surface->header.hwnd );
+     params.info = surface->info;
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 4f61c17..de58651 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -352,6 +352,11 @@ void user_check_not_lock(void)
+     }
+ }
+ 
++BOOL user_lock_held(void)
++{
++    return user_lock_thread == GetCurrentThreadId();
++}
++
+ static HANDLE get_display_device_init_mutex( void )
+ {
+     WCHAR bufferW[256];
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 32ebc91..3adf7b7 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -206,6 +206,7 @@ extern void reset_monitor_update_serial(void);
+ extern void user_lock(void);
+ extern void user_unlock(void);
+ extern void user_check_not_lock(void);
++extern BOOL user_lock_held(void);
+ extern BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid );
+ extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name );
+ extern BOOL use_default_gamma_ramp(void);
+-- 
+2.55.0
+
