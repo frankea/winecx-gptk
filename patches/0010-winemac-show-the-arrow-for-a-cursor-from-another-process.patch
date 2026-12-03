@@ -1,0 +1,45 @@
+From 6723b4731a00a264bc457f7c9613a70c8a706bac Mon Sep 17 00:00:00 2001
+From: Abdennour Helhal
+ <295901912+abdennourhelhal-dev@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:20:04 +0100
+Subject: [PATCH 10/10] winemac.drv: Show the arrow for a cursor another
+ process created.
+
+When the pointer is over a child window owned by another process
+(WebView2's browser window inside the app's window), the
+WM_WINE_SETCURSOR that reaches the process owning the Cocoa window
+carries a cursor handle created by that other process. get_icon_info()
+can't read it, so macdrv_SetCursor() returned without changing anything
+and the pointer stayed as last set, typically hidden by the SetCursor(0)
+sent when the cursor window changed: the pointer was invisible over the
+whole web view.
+
+Show the arrow instead. Shapes other than the arrow are still lost for
+such cursors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/winemac.drv/mouse.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index 5963edc..75948d1 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -749,8 +749,11 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
+         info.cbSize = sizeof(info);
+         if (!get_icon_info(cursor, &info))
+         {
+-            WARN("GetIconInfoExW failed\n");
+-            return;
++            /* A cursor set by another process (e.g. WebView2 hosted in a child window) can't be read
++             * here. Show the arrow instead of keeping the previous cursor, which may be hidden. */
++            WARN("GetIconInfoExW failed, using the arrow\n");
++            cursor_name = CFRetain(CFSTR("arrowCursor"));
++            goto done;
+         }
+ 
+         if ((cursor_name = copy_system_cursor_name(&info)))
+-- 
+2.55.0
+
