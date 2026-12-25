@@ -1,0 +1,60 @@
+Subject: [PATCH] ntdll: Set the file creation time on macOS.
+
+get_file_times() returns the native birth time on macOS. A creation-only
+SetFileTime() could succeed without changing it, making a cache such as
+C&C Remastered's User Maps treat a fresh download as stale on every open.
+
+Use fsetattrlist on the existing descriptor for explicit creation dates.
+Submit other requested dates in the same operation. Leave the existing
+path alone for callers that omit creation time.
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 71afba4..f595aa4 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1856,4 +1856,36 @@ static int futimens( int fd, const struct timespec spec[2] )
+ #endif
+
++#ifdef __APPLE__
++/* futimens() cannot set the birth time returned by get_file_times().
++ * Supply all requested dates together, in Darwin common-attribute order. */
++static NTSTATUS set_file_creation_time( HANDLE handle, int fd, LONGLONG creation, LONGLONG mtime, LONGLONG atime )
++{
++    struct attrlist attrs = {0};
++    struct timespec times[3];
++    const LONGLONG values[] = { creation, mtime, atime };
++    const attrgroup_t masks[] = { ATTR_CMN_CRTIME, ATTR_CMN_MODTIME, ATTR_CMN_ACCTIME };
++    OBJECT_BASIC_INFORMATION basic;
++    NTSTATUS status;
++    unsigned int i, count = 0;
++
++    /* server_get_unix_fd() only checks data access, not attribute rights. */
++    if ((status = NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), NULL ))) return status;
++    if (!(basic.GrantedAccess & FILE_WRITE_ATTRIBUTES)) return STATUS_ACCESS_DENIED;
++
++    attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
++    for (i = 0; i < ARRAY_SIZE(values); ++i)
++    {
++        if (!values[i]) continue;
++        attrs.commonattr |= masks[i];
++        times[count].tv_sec = values[i] / 10000000 - SECS_1601_TO_1970;
++        times[count].tv_nsec = (values[i] % 10000000) * 100;
++        count++;
++    }
++    if (fsetattrlist( fd, &attrs, times, count * sizeof(*times), 0 ) == -1)
++        return errno_to_status( errno );
++    return STATUS_SUCCESS;
++}
++#endif
++
+ static BOOL set_file_times_precise( int fd, const LARGE_INTEGER *mtime,
+                                     const LARGE_INTEGER *atime, NTSTATUS *status )
+@@ -5243,4 +5275,9 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             atime.QuadPart = info->LastAccessTime.QuadPart == -1 ? 0 : info->LastAccessTime.QuadPart;
+
++#ifdef __APPLE__
++            if (info->CreationTime.QuadPart > 0)
++                status = set_file_creation_time( handle, fd, info->CreationTime.QuadPart, mtime.QuadPart, atime.QuadPart );
++            else
++#endif
+             if (atime.QuadPart || mtime.QuadPart)
+                 status = set_file_times( fd, &mtime, &atime );
