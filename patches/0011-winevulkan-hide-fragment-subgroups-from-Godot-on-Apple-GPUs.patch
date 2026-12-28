@@ -1,0 +1,136 @@
+From 20a6b38713a200c5fa95eabbf6499e8206db6242 Mon Sep 17 00:00:00 2001
+From: c0sogi <>
+Date: Tue, 29 Dec 2026 02:08:32 +0900
+Subject: [PATCH] winevulkan: Hide fragment shader subgroups from Godot on
+ Apple GPUs.
+
+Godot 4.0 to 4.4 build the light clusters of the Forward+ renderer in a
+fragment shader. The version of that shader using subgroup operations loses
+lights on Apple GPUs, which shows as flickering black tiles over the 3D view.
+Godot's macOS builds disable it with MOLTENVK_USED, but its Windows builds use
+it whenever the device reports subgroup support in fragment shaders, and
+MoltenVK does.
+
+Clear the fragment stage from the reported subgroup stages for Godot on Apple
+GPUs, so that its shaders take the path without subgroups. Compute shaders keep
+them. Godot 4.5 and later use subgroups unconditionally and are not changed by
+this.
+---
+ dlls/winevulkan/loader.c        | 45 +++++++++++++++++++++++++++++++++
+ dlls/winevulkan/loader_thunks.c | 16 ------------
+ dlls/winevulkan/make_vulkan     |  2 ++
+ 3 files changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
+index 864328e..4231438 100644
+--- a/dlls/winevulkan/loader.c
++++ b/dlls/winevulkan/loader.c
+@@ -30,6 +30,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+ static HINSTANCE hinstance;
+ static BOOL get_device_proc_addr_instance_procs = FALSE;
++static BOOL hide_fragment_subgroups = FALSE;
+ static struct vulkan_instance_extensions instance_extensions; /* supported client instance extensions */
+ 
+ VkResult WINAPI vkEnumerateInstanceLayerProperties(uint32_t *count, VkLayerProperties *properties)
+@@ -390,6 +391,8 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+ 
+         if (app_info->pEngineName && !strcmp(app_info->pEngineName, "idTech"))
+             get_device_proc_addr_instance_procs = TRUE;
++        if (app_info->pEngineName && !strcmp(app_info->pEngineName, "Godot Engine"))
++            hide_fragment_subgroups = TRUE;
+     }
+ 
+     TRACE("Enabling %u client instance extensions\n", create_info->enabledExtensionCount);
+@@ -430,6 +433,48 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
+     return params.result;
+ }
+ 
++/* Godot 4.0 to 4.4 build the light clusters of the Forward+ renderer in a fragment
++ * shader. The version of that shader using subgroup operations loses lights on
++ * Apple GPUs, which shows as flickering black tiles. Godot's macOS builds disable
++ * it (MOLTENVK_USED in cluster_render.glsl), but its Windows builds pick it when
++ * the device reports subgroup support in fragment shaders. Hide that support from
++ * Godot on Apple GPUs, so it takes the path without subgroups there too.
++ */
++static void fixup_physical_device_properties2(VkPhysicalDeviceProperties2 *properties)
++{
++    VkBaseOutStructure *header;
++
++    if (!hide_fragment_subgroups || properties->properties.vendorID != 0x106b /* Apple */) return;
++
++    for (header = properties->pNext; header; header = header->pNext)
++    {
++        if (header->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
++            ((VkPhysicalDeviceSubgroupProperties *)header)->supportedStages &= ~VK_SHADER_STAGE_FRAGMENT_BIT;
++        else if (header->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES)
++            ((VkPhysicalDeviceVulkan11Properties *)header)->subgroupSupportedStages &= ~VK_SHADER_STAGE_FRAGMENT_BIT;
++    }
++}
++
++void WINAPI vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2 *properties)
++{
++    struct vkGetPhysicalDeviceProperties2_params params;
++
++    params.physicalDevice = physical_device;
++    params.pProperties = properties;
++    UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2, &params);
++    fixup_physical_device_properties2(properties);
++}
++
++void WINAPI vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2 *properties)
++{
++    struct vkGetPhysicalDeviceProperties2KHR_params params;
++
++    params.physicalDevice = physical_device;
++    params.pProperties = properties;
++    UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2KHR, &params);
++    fixup_physical_device_properties2(properties);
++}
++
+ void WINAPI vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *pAllocator)
+ {
+     struct vkDestroyInstance_params params;
+diff --git a/dlls/winevulkan/loader_thunks.c b/dlls/winevulkan/loader_thunks.c
+index 0b3aefb..a19cc75 100644
+--- a/dlls/winevulkan/loader_thunks.c
++++ b/dlls/winevulkan/loader_thunks.c
+@@ -5655,22 +5655,6 @@ void WINAPI vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhy
+     UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties, &params);
+ }
+ 
+-void WINAPI vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties)
+-{
+-    struct vkGetPhysicalDeviceProperties2_params params;
+-    params.physicalDevice = physicalDevice;
+-    params.pProperties = pProperties;
+-    UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2, &params);
+-}
+-
+-void WINAPI vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties)
+-{
+-    struct vkGetPhysicalDeviceProperties2KHR_params params;
+-    params.physicalDevice = physicalDevice;
+-    params.pProperties = pProperties;
+-    UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2KHR, &params);
+-}
+-
+ VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, const VkQueueFamilyDataGraphPropertiesARM *pQueueFamilyDataGraphProperties, VkBaseOutStructure *pProperties)
+ {
+     struct vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM_params params;
+diff --git a/dlls/winevulkan/make_vulkan b/dlls/winevulkan/make_vulkan
+index 9565729..c0dc29f 100755
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -295,6 +295,8 @@ MANUAL_LOADER_THUNKS = {
+     "vkEnumerateInstanceExtensionProperties",
+     "vkEnumerateInstanceVersion",
+     "vkFreeCommandBuffers",
++    "vkGetPhysicalDeviceProperties2",
++    "vkGetPhysicalDeviceProperties2KHR",
+ }
+ 
+ # Force making copies of structs even without chains
+-- 
+2.50.1 (Apple Git-155)
+
