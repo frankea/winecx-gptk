@@ -1,0 +1,77 @@
+Subject: [PATCH] ntdll: Set the file creation time on macOS.
+
+get_file_times() returns the native birth time on macOS. A creation-only
+SetFileTime() could succeed without changing it, making a cache such as
+C&C Remastered's User Maps treat a fresh download as stale on every open.
+
+Use fsetattrlist on the existing descriptor for explicit creation dates.
+Submit other requested dates in the same operation. Leave the existing
+path alone for callers that omit creation time.
+
+If the volume reports that it cannot store creation dates, set the other
+dates through set_file_times() and succeed as before. Other errors are
+still returned to the caller.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 69ed66c..1b533e6 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1631,6 +1631,46 @@ static NTSTATUS set_file_times( int fd, const LARGE_INTEGER *mtime, const LARGE_
+ }
+ 
+ 
++#ifdef __APPLE__
++/* futimens() cannot set the birth time returned by get_file_times().
++ * Supply all requested dates together, in Darwin common-attribute order. */
++static NTSTATUS set_file_creation_time( HANDLE handle, int fd, const LARGE_INTEGER *creation,
++                                        const LARGE_INTEGER *mtime, const LARGE_INTEGER *atime )
++{
++    struct attrlist attrs = {0};
++    struct timespec times[3];
++    const LONGLONG values[] = { creation->QuadPart, mtime->QuadPart, atime->QuadPart };
++    const attrgroup_t masks[] = { ATTR_CMN_CRTIME, ATTR_CMN_MODTIME, ATTR_CMN_ACCTIME };
++    OBJECT_BASIC_INFORMATION basic;
++    NTSTATUS status;
++    unsigned int i, count = 0;
++
++    /* server_get_unix_fd() only checks data access, not attribute rights. */
++    if ((status = NtQueryObject( handle, ObjectBasicInformation, &basic, sizeof(basic), NULL ))) return status;
++    if (!(basic.GrantedAccess & FILE_WRITE_ATTRIBUTES)) return STATUS_ACCESS_DENIED;
++
++    attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
++    for (i = 0; i < ARRAY_SIZE(values); ++i)
++    {
++        if (!values[i]) continue;
++        attrs.commonattr |= masks[i];
++        times[count].tv_sec = values[i] / 10000000 - SECS_1601_TO_1970;
++        times[count].tv_nsec = (values[i] % 10000000) * 100;
++        count++;
++    }
++    if (!fsetattrlist( fd, &attrs, times, count * sizeof(*times), 0 )) return STATUS_SUCCESS;
++
++    /* ENOTSUP and EOPNOTSUPP are distinct on Darwin. */
++    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) return errno_to_status( errno );
++
++    /* The volume can't store creation dates, still set the others. */
++    WARN( "creation time not supported, errno %d\n", errno );
++    if (!mtime->QuadPart && !atime->QuadPart) return STATUS_SUCCESS;
++    return set_file_times( fd, mtime, atime );
++}
++#endif
++
++
+ static inline void get_file_times( const struct stat *st, LARGE_INTEGER *mtime, LARGE_INTEGER *ctime,
+                                    LARGE_INTEGER *atime, LARGE_INTEGER *creation )
+ {
+@@ -4926,6 +4966,11 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             mtime.QuadPart = info->LastWriteTime.QuadPart == -1 ? 0 : info->LastWriteTime.QuadPart;
+             atime.QuadPart = info->LastAccessTime.QuadPart == -1 ? 0 : info->LastAccessTime.QuadPart;
+ 
++#ifdef __APPLE__
++            if (info->CreationTime.QuadPart > 0)
++                status = set_file_creation_time( handle, fd, &info->CreationTime, &mtime, &atime );
++            else
++#endif
+             if (atime.QuadPart || mtime.QuadPart)
+                 status = set_file_times( fd, &mtime, &atime );
+ 
